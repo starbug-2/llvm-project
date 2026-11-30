@@ -156,6 +156,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeRISCVTarget() {
   initializeStarbugVLIWPacketizerPass(*PR);
   initializeStarbugVLIWBundleLayoutPass(*PR);
   initializeStarbugNarrowIVPass(*PR);
+  initializeStarbugSuperblockPass(*PR);
   initializeRISCVPreAllocZilsdOptPass(*PR);
   initializeRISCVExpandAtomicPseudoPass(*PR);
   initializeRISCVRedundantCopyEliminationPass(*PR);
@@ -687,6 +688,9 @@ void RISCVPassConfig::addPreRegAlloc() {
       (IsStarbugCPU && EnableStarbugMachinePipeliner);
   if (TM->getOptLevel() != CodeGenOptLevel::None && UseMachinePipeliner)
     addPass(&MachinePipelinerID);
+  // Still SSA: a moved operation needs no live-interval update.
+  if (TM->getOptLevel() != CodeGenOptLevel::None && IsStarbugCPU)
+    addPass(createStarbugSuperblockPass());
 
   addPass(createRISCVVMV0EliminationPass());
 }

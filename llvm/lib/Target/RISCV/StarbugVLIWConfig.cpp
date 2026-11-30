@@ -118,6 +118,47 @@ static cl::opt<bool> StarbugVAssumeDisjointMemory(
     "starbug-vliw-assume-disjoint-memory", cl::init(false), cl::Hidden,
     cl::desc("Allow load/store reordering in packetizer when stream bases are disjoint"));
 
+static cl::opt<SuperblockMode> StarbugSuperblockMode(
+    "starbug-superblock", cl::init(SuperblockMode::Off), cl::Hidden,
+    cl::desc("Starbug superblock scheduling"),
+    cl::values(clEnumValN(SuperblockMode::Off, "off", "Do not run"),
+               clEnumValN(SuperblockMode::Stats, "stats",
+                          "Report traces and candidates to stderr; no change"),
+               clEnumValN(SuperblockMode::On, "on",
+                          "Move safe operations above side exits")));
+
+static cl::opt<double> StarbugSuperblockProb(
+    "starbug-superblock-prob", cl::init(0.85), cl::Hidden,
+    cl::desc("Minimum edge probability a superblock trace follows"));
+
+static cl::opt<unsigned> StarbugSuperblockMaxBlocks(
+    "starbug-superblock-max-blocks", cl::init(8), cl::Hidden,
+    cl::desc("Maximum blocks in one superblock"));
+
+static cl::opt<unsigned> StarbugSuperblockMaxInstrs(
+    "starbug-superblock-max-instrs", cl::init(512), cl::Hidden,
+    cl::desc("Superblocks with more instructions are not scheduled"));
+
+static cl::opt<unsigned> StarbugSuperblockTailDupBudget(
+    "starbug-superblock-taildup-budget", cl::init(0), cl::Hidden,
+    cl::desc("Instructions per function tail duplication may add to remove "
+             "side entrances (0 disables it)"));
+
+static cl::opt<unsigned> StarbugSuperblockRegBudget(
+    "starbug-superblock-reg-budget", cl::init(0), cl::Hidden,
+    cl::desc("Values a superblock may keep live across one exit, per register "
+             "file (0 uses the unroll register budgets)"));
+
+static cl::opt<bool> StarbugSuperblockIncludeIfConvertible(
+    "starbug-superblock-include-ifconvertible", cl::init(false), cl::Hidden,
+    cl::desc("Extend a superblock through a small triangle or diamond the "
+             "packetizer would otherwise if-convert"));
+
+static cl::opt<bool> StarbugSuperblockSpeculateLoads(
+    "starbug-superblock-speculate-loads", cl::init(false), cl::Hidden,
+    cl::desc("Hoist a load above a side exit when its address is in range "
+             "independent of that exit"));
+
 LaneConfig::LaneConfig() = default;
 
 LaneConfig::LaneConfig(unsigned LaneId, unsigned NumClasses)
@@ -348,6 +389,18 @@ StarbugVLIWConfig StarbugVLIWConfig::fromCommandLine() {
   Cfg.Scheduler.DebugInstrsTransparent = StarbugVDebugTransparent;
   Cfg.Scheduler.EmitSingleInstructionHints = StarbugVEmitSingleHints;
   Cfg.Scheduler.PacketizePCRelative = StarbugVPacketizePCRel;
+
+  Cfg.Superblock.Mode = StarbugSuperblockMode;
+  Cfg.Superblock.ProbThreshold =
+      std::clamp(StarbugSuperblockProb.getValue(), 0.5, 1.0);
+  Cfg.Superblock.MaxTraceBlocks =
+      std::max(2u, StarbugSuperblockMaxBlocks.getValue());
+  Cfg.Superblock.MaxTraceInstrs =
+      std::max(1u, StarbugSuperblockMaxInstrs.getValue());
+  Cfg.Superblock.TailDupBudget = StarbugSuperblockTailDupBudget;
+  Cfg.Superblock.RegBudget = StarbugSuperblockRegBudget;
+  Cfg.Superblock.IncludeIfConvertible = StarbugSuperblockIncludeIfConvertible;
+  Cfg.Superblock.SpeculateLoads = StarbugSuperblockSpeculateLoads;
 
   // TODO: Replace this with generated config loading from YAML-derived data.
   // For now, expand lane vector using lane0-any + ALU-only lanes.

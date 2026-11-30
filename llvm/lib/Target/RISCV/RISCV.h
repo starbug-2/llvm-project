@@ -123,6 +123,8 @@ FunctionPass *createStarbugVLIWBundleLayoutPass();
 void initializeStarbugVLIWBundleLayoutPass(PassRegistry &);
 FunctionPass *createStarbugNarrowIVPass();
 void initializeStarbugNarrowIVPass(PassRegistry &);
+FunctionPass *createStarbugSuperblockPass();
+void initializeStarbugSuperblockPass(PassRegistry &);
 
 FunctionPass *createRISCVPreAllocZilsdOptPass();
 void initializeRISCVPreAllocZilsdOptPass(PassRegistry &);
