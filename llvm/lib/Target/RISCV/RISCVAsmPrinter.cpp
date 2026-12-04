@@ -318,6 +318,8 @@ void RISCVAsmPrinter::emitInstruction(const MachineInstr *MI) {
   }
 
   switch (MI->getOpcode()) {
+  case RISCV::STARBUG_CYCLE_FENCE:
+    report_fatal_error("STARBUG_CYCLE_FENCE reached the assembler");
   case RISCV::STARBUG_BUNDLE_HINT: {
     // Operands are the length, the shared predicate register (0 is
     // unconditional), and the per-lane sense field. The lane mask is the

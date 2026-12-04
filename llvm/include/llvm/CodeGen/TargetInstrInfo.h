@@ -866,6 +866,16 @@ public:
     virtual bool isMVEExpanderSupported() { return false; }
   };
 
+  /// Insert a barrier before \p InsertAt that later scheduling and packetization
+  /// must not cross. The barrier separates one cycle of a modulo-scheduled
+  /// kernel from the next. Returns the barrier, or nullptr when this target
+  /// does not keep modulo cycles apart.
+  virtual MachineInstr *
+  insertModuloCycleFence(MachineBasicBlock &MBB,
+                         MachineBasicBlock::iterator InsertAt) const {
+    return nullptr;
+  }
+
   /// Analyze loop L, which must be a single-basic-block loop, and if the
   /// conditions can be understood enough produce a PipelinerLoopInfo object.
   virtual std::unique_ptr<PipelinerLoopInfo>

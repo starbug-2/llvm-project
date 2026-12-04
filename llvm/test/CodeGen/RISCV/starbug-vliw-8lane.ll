@@ -124,23 +124,23 @@ define i32 @section_bases(i32 %x, i32 %y) nounwind {
 
 define i32 @stride_pair() nounwind {
 ; CHECK-LABEL: stride_pair:
-; A 192 header covers two lanes, so the lw after the add is the next packet.
-; CHECK: beq
+; The pipelined kernel keeps the two loads in different packets. A 192 header
+; is two lanes: the add and one lw. The other lw is the next packet.
+; CHECK: This Inner Loop Header
 ; CHECK: sb2.header un, 0, 192
+; CHECK-NEXT: add{{[[:space:]]}}
 ; CHECK-NEXT: lw
-; CHECK-NEXT: add
+; CHECK: sb2.header un, 0, 192
+; CHECK-NEXT: add{{[[:space:]]}}
 ; CHECK-NEXT: lw
 ; SKEW4-LABEL: stride_pair:
-; SKEW4: addi a3, a4, 32
-; SKEW4: sb2.header un, 0, 224
-; SKEW4-NEXT: lw
-; SKEW4-NEXT: addi
-; SKEW4-NEXT: add
-; SKEW4-NEXT: addi
-; SKEW4-NEXT: beq
+; SKEW4: This Inner Loop Header
 ; SKEW4: sb2.header un, 0, 192
+; SKEW4-NEXT: add{{[[:space:]]}}
 ; SKEW4-NEXT: lw
-; SKEW4-NEXT: add
+; SKEW4: sb2.header un, 0, 192
+; SKEW4-NEXT: add{{[[:space:]]}}
+; SKEW4-NEXT: lw
 entry:
   br label %loop
 loop:

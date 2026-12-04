@@ -19,6 +19,7 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
+#include <optional>
 
 #define DEBUG_TYPE "pipeliner"
 using namespace llvm;
@@ -134,10 +135,19 @@ void ModuloScheduleExpander::generatePipelinedLoop() {
   LIS.insertMBBInMaps(KernelBB);
 
   // Rearrange the instructions to generate the new, pipelined loop,
-  // and update register names as needed.
+  // and update register names as needed. A target fence between two cycles
+  // keeps the post-RA packetizer from pulling the next modulo slot forward.
+  std::optional<int> PrevCycle;
   for (MachineInstr *CI : Schedule.getInstructions()) {
     if (CI->isPHI())
       continue;
+    int Cycle = Schedule.getCycle(CI);
+    if (PrevCycle && *PrevCycle != Cycle) {
+      if (MachineInstr *Fence =
+              TII->insertModuloCycleFence(*KernelBB, KernelBB->end()))
+        LIS.InsertMachineInstrInMaps(*Fence);
+    }
+    PrevCycle = Cycle;
     unsigned StageNum = Schedule.getStage(CI);
     MachineInstr *NewMI = cloneInstr(CI, MaxStageCount, StageNum);
     updateInstruction(NewMI, false, MaxStageCount, StageNum, VRMap);
@@ -2176,6 +2186,12 @@ void ModuloScheduleExpanderMVE::insertCondBranch(MachineBasicBlock &MBB,
   } else {
     TII->insertBranch(MBB, &GreaterThan, &Otherwise, Cond, DebugLoc());
   }
+
+  // The target hook inserts the compare sequence directly into MBB. Those
+  // instructions need slot indexes before the next pass looks at the block.
+  for (MachineInstr &MI : MBB)
+    if (LIS.isNotInMIMap(MI))
+      LIS.InsertMachineInstrInMaps(MI);
 }
 
 /// Generate a pipelined loop that is unrolled by using MVE algorithm and any
@@ -2575,10 +2591,20 @@ void ModuloScheduleExpanderMVE::generateKernel(
   SmallVector<ValueMapTy> PhiVRMap;
   PhiVRMap.resize(NumUnroll);
   DenseMap<MachineInstr *, std::pair<int, int>> NewMIMap;
+  std::optional<int> PrevCycle;
   for (int UnrollNum = 0; UnrollNum < NumUnroll; ++UnrollNum) {
     for (MachineInstr *MI : Schedule.getInstructions()) {
       if (MI->isPHI())
         continue;
+      int Cycle = Schedule.getCycle(MI);
+      // PrevCycle is kept across unroll copies. The last slot of one copy and
+      // the first slot of the next are different issue cycles.
+      if (PrevCycle && *PrevCycle != Cycle) {
+        if (MachineInstr *Fence =
+                TII->insertModuloCycleFence(*NewKernel, NewKernel->end()))
+          LIS.InsertMachineInstrInMaps(*Fence);
+      }
+      PrevCycle = Cycle;
       int StageNum = Schedule.getStage(MI);
       MachineInstr *NewMI = cloneInstr(MI);
       if (UnrollNum == NumUnroll - 1)

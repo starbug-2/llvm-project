@@ -5181,6 +5181,16 @@ class RISCVPipelinerLoopInfo : public TargetInstrInfo::PipelinerLoopInfo {
   SmallVector<MachineOperand, 3> Cond;
   MachineBasicBlock *LoopBB = nullptr;
 
+  // Set when the latch is a constant-step induction compared by a branch we
+  // can replay. Modulo variable expansion needs that replay.
+  bool MVESupported = false;
+  unsigned ExitOpc = 0;
+  bool IVIsLHS = false;
+  MachineOperand Other = MachineOperand::CreateImm(0);
+  int64_t Step = 0;
+  Register InitReg;
+  MachineInstr *IVUpdate = nullptr;
+
   static bool isConstStepOfPhi(const MachineInstr *Def, MachineBasicBlock *Loop,
                                const MachineRegisterInfo &MRI) {
     if (!Def || Def->getParent() != Loop)
@@ -5205,11 +5215,165 @@ class RISCVPipelinerLoopInfo : public TargetInstrInfo::PipelinerLoopInfo {
     return SrcDef && SrcDef->isPHI() && SrcDef->getParent() == Loop;
   }
 
+  void initMVE() {
+    MVESupported = false;
+    if (!LoopBB || Cond.size() != 3 || !Cond[0].isImm())
+      return;
+    switch (Cond[0].getImm()) {
+    case RISCV::BEQ:
+    case RISCV::BNE:
+    case RISCV::BLT:
+    case RISCV::BGE:
+    case RISCV::BLTU:
+    case RISCV::BGEU:
+      break;
+    default:
+      return;
+    }
+    const MachineRegisterInfo &MRI = LoopBB->getParent()->getRegInfo();
+    auto AsIV = [&](const MachineOperand &Op) -> MachineInstr * {
+      if (!Op.isReg() || !Op.getReg().isVirtual())
+        return nullptr;
+      MachineInstr *Def = MRI.getVRegDef(Op.getReg());
+      if (!isConstStepOfPhi(Def, LoopBB, MRI))
+        return nullptr;
+      return Def;
+    };
+    MachineInstr *IVDef = nullptr;
+    const MachineOperand *OtherOp = nullptr;
+    if ((IVDef = AsIV(Cond[1]))) {
+      OtherOp = &Cond[2];
+      IVIsLHS = true;
+    } else if ((IVDef = AsIV(Cond[2]))) {
+      OtherOp = &Cond[1];
+      IVIsLHS = false;
+    } else {
+      return;
+    }
+    if (OtherOp->isImm()) {
+      if (!isInt<12>(OtherOp->getImm()))
+        return;
+    } else if (!OtherOp->isReg() || !OtherOp->getReg().isValid()) {
+      return;
+    }
+
+    int64_t IVStep = 0;
+    Register Src;
+    if (IVDef->getOpcode() == RISCV::ADDI) {
+      IVStep = IVDef->getOperand(2).getImm();
+      Src = IVDef->getOperand(1).getReg();
+    } else {
+      IVStep = IVDef->getOperand(1).getImm();
+      Src = IVDef->getOperand(0).getReg();
+    }
+    if (!isInt<12>(IVStep) || IVStep == 0)
+      return;
+    MachineInstr *Phi = MRI.getVRegDef(Src);
+    if (!Phi || !Phi->isPHI() || Phi->getParent() != LoopBB)
+      return;
+    Register Init;
+    for (unsigned I = 1; I + 1 < Phi->getNumOperands(); I += 2) {
+      if (!Phi->getOperand(I + 1).isMBB() ||
+          Phi->getOperand(I + 1).getMBB() == LoopBB)
+        continue;
+      if (!Phi->getOperand(I).isReg())
+        return;
+      Init = Phi->getOperand(I).getReg();
+    }
+    if (!Init.isValid())
+      return;
+
+    ExitOpc = static_cast<unsigned>(Cond[0].getImm());
+    Other = *OtherOp;
+    Step = IVStep;
+    InitReg = Init;
+    IVUpdate = IVDef;
+    MVESupported = true;
+  }
+
+  // The packetizer will pull an independent instruction across this sequence
+  // and can place a use before its def. A cycle fence is a barrier it already
+  // honors, so each instruction of the replayed latch stays in program order.
+  void fence(MachineBasicBlock &MBB) const {
+    const TargetInstrInfo *TII = MBB.getParent()->getSubtarget().getInstrInfo();
+    TII->insertModuloCycleFence(MBB, MBB.end());
+  }
+
+  Register emitAdd(MachineBasicBlock &MBB, Register Src, int64_t Imm) const {
+    MachineRegisterInfo &MRI = MBB.getParent()->getRegInfo();
+    const TargetInstrInfo *TII = MBB.getParent()->getSubtarget().getInstrInfo();
+    fence(MBB);
+    Register Dst = MRI.createVirtualRegister(&RISCV::GPRRegClass);
+    BuildMI(MBB, MBB.end(), DebugLoc(), TII->get(RISCV::ADDI), Dst)
+        .addReg(Src)
+        .addImm(Imm);
+    return Dst;
+  }
+
+  // 1 when the latch would exit on this IV value.
+  Register emitExitFlag(MachineBasicBlock &MBB, Register IV) const {
+    MachineRegisterInfo &MRI = MBB.getParent()->getRegInfo();
+    const TargetInstrInfo *TII = MBB.getParent()->getSubtarget().getInstrInfo();
+    Register OtherReg;
+    if (Other.isReg()) {
+      OtherReg = Other.getReg();
+    } else {
+      fence(MBB);
+      OtherReg = MRI.createVirtualRegister(&RISCV::GPRRegClass);
+      BuildMI(MBB, MBB.end(), DebugLoc(), TII->get(RISCV::ADDI), OtherReg)
+          .addReg(RISCV::X0)
+          .addImm(Other.getImm());
+    }
+    Register LHS = IVIsLHS ? IV : OtherReg;
+    Register RHS = IVIsLHS ? OtherReg : IV;
+    auto Cmp = [&](unsigned Opc, Register A, Register B) {
+      fence(MBB);
+      Register Dst = MRI.createVirtualRegister(&RISCV::GPRRegClass);
+      BuildMI(MBB, MBB.end(), DebugLoc(), TII->get(Opc), Dst).addReg(A).addReg(B);
+      return Dst;
+    };
+    auto Invert = [&](Register Bit) {
+      fence(MBB);
+      Register Dst = MRI.createVirtualRegister(&RISCV::GPRRegClass);
+      BuildMI(MBB, MBB.end(), DebugLoc(), TII->get(RISCV::XORI), Dst)
+          .addReg(Bit)
+          .addImm(1);
+      return Dst;
+    };
+    switch (ExitOpc) {
+    case RISCV::BLT:
+      return Cmp(RISCV::SLT, LHS, RHS);
+    case RISCV::BGE:
+      return Invert(Cmp(RISCV::SLT, LHS, RHS));
+    case RISCV::BLTU:
+      return Cmp(RISCV::SLTU, LHS, RHS);
+    case RISCV::BGEU:
+      return Invert(Cmp(RISCV::SLTU, LHS, RHS));
+    case RISCV::BEQ: {
+      Register Diff = Cmp(RISCV::XOR, LHS, RHS);
+      fence(MBB);
+      Register Dst = MRI.createVirtualRegister(&RISCV::GPRRegClass);
+      BuildMI(MBB, MBB.end(), DebugLoc(), TII->get(RISCV::SLTIU), Dst)
+          .addReg(Diff)
+          .addImm(1);
+      return Dst;
+    }
+    case RISCV::BNE: {
+      Register Diff = Cmp(RISCV::XOR, LHS, RHS);
+      return Cmp(RISCV::SLTU, RISCV::X0, Diff);
+    }
+    default:
+      llvm_unreachable("unsupported pipeliner branch");
+    }
+  }
+
 public:
   RISCVPipelinerLoopInfo(const MachineInstr *LHS, const MachineInstr *RHS,
                          const SmallVectorImpl<MachineOperand> &Cond,
                          MachineBasicBlock *LoopBB)
-      : LHS(LHS), RHS(RHS), Cond(Cond.begin(), Cond.end()), LoopBB(LoopBB) {}
+      : LHS(LHS), RHS(RHS), Cond(Cond.begin(), Cond.end()), LoopBB(LoopBB) {
+    initMVE();
+  }
 
   // A loop this hook cannot describe is left unpipelined. The caller drops
   // the info object when this returns false.
@@ -5270,6 +5434,49 @@ public:
     // remaining trips. Moving the limit by TripCountAdjust would skip them.
     (void)TripCountAdjust;
   }
+
+  bool isMVEExpanderSupported() override { return MVESupported; }
+
+  void createRemainingIterationsGreaterCondition(
+      int TC, MachineBasicBlock &MBB, SmallVectorImpl<MachineOperand> &CondOut,
+      DenseMap<MachineInstr *, MachineInstr *> &LastStage0Insts) override {
+    assert(MVESupported && "MVE condition requested for an unsupported loop");
+    // The latch reads the post-increment IV. Replaying that compare TC+1
+    // times answers "do the next TC+1 iterations all stay in the loop?"
+    Register Cur;
+    auto Stage0 = LastStage0Insts.find(IVUpdate);
+    if (Stage0 != LastStage0Insts.end())
+      Cur = Stage0->second->getOperand(0).getReg();
+    else
+      Cur = emitAdd(MBB, InitReg, Step);
+
+    MachineRegisterInfo &MRI = MBB.getParent()->getRegInfo();
+    const TargetInstrInfo *TII = MBB.getParent()->getSubtarget().getInstrInfo();
+    fence(MBB);
+    Register Acc = MRI.createVirtualRegister(&RISCV::GPRRegClass);
+    BuildMI(MBB, MBB.end(), DebugLoc(), TII->get(RISCV::ADDI), Acc)
+        .addReg(RISCV::X0)
+        .addImm(0);
+    for (int I = 0; I <= TC; ++I) {
+      Register Flag = emitExitFlag(MBB, Cur);
+      fence(MBB);
+      Register Next = MRI.createVirtualRegister(&RISCV::GPRRegClass);
+      BuildMI(MBB, MBB.end(), DebugLoc(), TII->get(RISCV::OR), Next)
+          .addReg(Acc)
+          .addReg(Flag);
+      Acc = Next;
+      if (I != TC)
+        Cur = emitAdd(MBB, Cur, Step);
+    }
+    // Keep the branch, which is inserted after this hook returns, out of the
+    // last compare's packet.
+    fence(MBB);
+    // No exit among those iterations means more than TC iterations remain.
+    CondOut.clear();
+    CondOut.push_back(MachineOperand::CreateImm(RISCV::BEQ));
+    CondOut.push_back(MachineOperand::CreateReg(Acc, /*isDef=*/false));
+    CondOut.push_back(MachineOperand::CreateReg(RISCV::X0, /*isDef=*/false));
+  }
 };
 } // namespace
 
@@ -5316,6 +5523,23 @@ RISCVInstrInfo::analyzeLoopForPipelining(MachineBasicBlock *LoopBB) const {
   if (!Info->canUpdateTripCount())
     return nullptr;
   return Info;
+}
+
+MachineInstr *RISCVInstrInfo::insertModuloCycleFence(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator InsertAt) const {
+  if (!STI.hasStarbugVLIW())
+    return nullptr;
+  return BuildMI(MBB, InsertAt, DebugLoc(), get(RISCV::STARBUG_CYCLE_FENCE));
+}
+
+bool RISCVInstrInfo::isSchedulingBoundary(const MachineInstr &MI,
+                                         const MachineBasicBlock *MBB,
+                                         const MachineFunction &MF) const {
+  // A modulo-cycle fence is the only thing keeping the kernel's issue slots
+  // from being rescheduled into each other.
+  if (MI.getOpcode() == RISCV::STARBUG_CYCLE_FENCE)
+    return true;
+  return TargetInstrInfo::isSchedulingBoundary(MI, MBB, MF);
 }
 
 // FIXME: We should remove this if we have a default generic scheduling model.

@@ -381,6 +381,8 @@ public:
   bool enableSubRegLiveness() const override;
 
   bool enableMachinePipeliner() const override;
+  bool enablePipelinerRegPressureLimit() const override;
+  bool enableModuloVariableExpansion() const override;
 
   bool useDFAforSMS() const override { return false; }
 

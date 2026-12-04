@@ -256,6 +256,16 @@ bool RISCVSubtarget::enableMachinePipeliner() const {
   return getSchedModel().hasInstrSchedModel();
 }
 
+bool RISCVSubtarget::enablePipelinerRegPressureLimit() const {
+  // The overlapped kernel lives in the integer file and, when F or D is on,
+  // the floating-point file. Both limits come from the architectural classes.
+  return hasStarbugVLIW();
+}
+
+bool RISCVSubtarget::enableModuloVariableExpansion() const {
+  return hasStarbugVLIW();
+}
+
 void RISCVSubtarget::mirFileLoaded(MachineFunction &MF) const {
   // We usually compute max call frame size after ISel. Do the computation now
   // if the .mir file didn't specify it. Note that this will probably give you

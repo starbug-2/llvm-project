@@ -211,6 +211,14 @@ public:
   /// True if the subtarget should run WindowScheduler.
   virtual bool enableWindowScheduler() const { return true; }
 
+  /// When -pipeliner-register-pressure is not set on the command line, reject
+  /// a modulo schedule whose register pressure would spill.
+  virtual bool enablePipelinerRegPressureLimit() const { return false; }
+
+  /// When -pipeliner-mve-cg is not set on the command line, expand a modulo
+  /// schedule with modulo variable expansion if the loop supports it.
+  virtual bool enableModuloVariableExpansion() const { return false; }
+
   /// True if the subtarget should enable joining global copies.
   ///
   /// By default this is enabled if the machine scheduler is enabled, but

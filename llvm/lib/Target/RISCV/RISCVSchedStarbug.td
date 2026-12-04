@@ -221,7 +221,7 @@ let SchedModel = StarbugVLIWModel in {
                        HFENCE_VVMA, HFENCE_GVMA, SCTRCLR,
                        HLV_B, HLV_BU, HLV_H, HLV_HU, HLVX_HU, HLV_W, HLVX_WU,
                        HLV_WU, HLV_D, HSV_B, HSV_H, HSV_W, HSV_D,
-                       STARBUG_BUNDLE_HINT)>;
+                       STARBUG_BUNDLE_HINT, STARBUG_CYCLE_FENCE)>;
 
   // COPY is scheduled. It is a register move and may use any issue slot.
   def : InstRW<[WriteIALU], (instrs COPY)>;

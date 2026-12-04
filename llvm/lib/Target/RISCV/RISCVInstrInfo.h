@@ -324,6 +324,13 @@ public:
   std::unique_ptr<TargetInstrInfo::PipelinerLoopInfo>
   analyzeLoopForPipelining(MachineBasicBlock *LoopBB) const override;
 
+  MachineInstr *
+  insertModuloCycleFence(MachineBasicBlock &MBB,
+                         MachineBasicBlock::iterator InsertAt) const override;
+
+  bool isSchedulingBoundary(const MachineInstr &MI, const MachineBasicBlock *MBB,
+                            const MachineFunction &MF) const override;
+
   bool isHighLatencyDef(int Opc) const override;
 
   /// Return true if \p MI is a COPY to a vector register of a specific \p LMul,

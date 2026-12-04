@@ -195,6 +195,14 @@ static cl::opt<bool>
     MVECodeGen("pipeliner-mve-cg", cl::Hidden, cl::init(false),
                cl::desc("Use the MVE code generator for software pipelining"));
 
+/// An explicit -pipeliner-mve-cg wins, including an explicit false. Otherwise
+/// the subtarget decides.
+static bool useMVEExpander(const MachineFunction &MF) {
+  if (MVECodeGen.getNumOccurrences())
+    return MVECodeGen;
+  return MF.getSubtarget().enableModuloVariableExpansion();
+}
+
 /// A command line argument to limit the number of store instructions in the
 /// target basic block.
 static cl::opt<unsigned> SwpMaxNumStores(
@@ -936,7 +944,7 @@ void SwingSchedulerDAG::schedule() {
   if (ExperimentalCodeGen && NewInstrChanges.empty()) {
     PeelingModuloScheduleExpander MSE(MF, MS, &LIS);
     MSE.expand();
-  } else if (MVECodeGen && NewInstrChanges.empty() &&
+  } else if (useMVEExpander(MF) && NewInstrChanges.empty() &&
              LoopPipelinerInfo->isMVEExpanderSupported() &&
              ModuloScheduleExpanderMVE::canApply(Loop)) {
     ModuloScheduleExpanderMVE MSE(MF, MS, LIS);
@@ -2794,7 +2802,13 @@ bool SwingSchedulerDAG::schedulePipeline(SMSchedule &Schedule) {
 
   bool scheduleFound = false;
   std::unique_ptr<HighRegisterPressureDetector> HRPDetector;
-  if (LimitRegPressure) {
+  // An explicit flag wins. Otherwise a target with a small register file can
+  // ask the search to drop a schedule that would spill.
+  const bool LimitPressure =
+      LimitRegPressure.getNumOccurrences()
+          ? static_cast<bool>(LimitRegPressure)
+          : MF.getSubtarget().enablePipelinerRegPressureLimit();
+  if (LimitPressure) {
     HRPDetector =
         std::make_unique<HighRegisterPressureDetector>(Loop.getHeader(), MF);
     HRPDetector->init(RegClassInfo);
@@ -2880,7 +2894,7 @@ bool SwingSchedulerDAG::schedulePipeline(SMSchedule &Schedule) {
 
     // If a schedule was found and the option is enabled, check if the schedule
     // might generate additional register spills/fills.
-    if (scheduleFound && LimitRegPressure)
+    if (scheduleFound && LimitPressure)
       scheduleFound =
           !HRPDetector->detect(this, Schedule, Schedule.getMaxStageCount());
   }

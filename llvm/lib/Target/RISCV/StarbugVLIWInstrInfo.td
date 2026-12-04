@@ -7,6 +7,14 @@ let hasSideEffects = 1, mayLoad = 0, mayStore = 0, isPseudo = 1 in {
       : Pseudo<(outs), (ins i32imm:$len, i32imm:$creg, i32imm:$sense), []>;
 }
 
+// Separates two modulo-scheduled cycles in a software-pipelined kernel.
+// The post-RA scheduler must not move instructions across it. The packetizer
+// flushes the packet in flight and deletes the pseudo, so it never reaches
+// the assembler. Prolog and epilog blocks do not get one.
+let hasSideEffects = 1, mayLoad = 0, mayStore = 0, isPseudo = 1 in {
+  def STARBUG_CYCLE_FENCE : Pseudo<(outs), (ins), []>;
+}
+
 // Shared predicate register. 0 prints as 'un'. 1..7 name x9..x15.
 def SB2CRegAsmOperand : AsmOperandClass {
   let Name = "SB2CReg";
