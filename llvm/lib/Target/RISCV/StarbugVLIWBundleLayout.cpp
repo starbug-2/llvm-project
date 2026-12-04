@@ -35,6 +35,7 @@
 #include "RISCVInstrInfo.h"
 #include "RISCVSubtarget.h"
 #include "StarbugVLIWConfig.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -44,6 +45,7 @@
 #include "llvm/InitializePasses.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/MathExtras.h"
 
 using namespace llvm;
@@ -85,6 +87,15 @@ static cl::opt<unsigned> StarbugVLayoutVerbose(
 
 namespace {
 
+/// Members of hinted packets that straddled a line, and how many of those
+/// left the pass with no header. A kept predicated packet is recorded once
+/// even if a later round walks it again.
+struct LineRuleCounts {
+  uint64_t Entered = 0;
+  uint64_t Demoted = 0;
+  SmallPtrSet<const MachineInstr *, 16> Kept;
+};
+
 class StarbugVLIWBundleLayout : public MachineFunctionPass {
 public:
   static char ID;
@@ -103,7 +114,8 @@ private:
   /// just invalidated for everything downstream.
   bool repairFirstStraddle(MachineBasicBlock &MBB, uint64_t &Offset,
                            const RISCVInstrInfo &TII, unsigned HintBytes,
-                           unsigned LineBytes, unsigned MaxWidth, bool HasZca);
+                           unsigned LineBytes, unsigned MaxWidth, bool HasZca,
+                           LineRuleCounts &Counts);
 };
 
 /// A group of consecutive members that the fetch unit will accept as one
@@ -237,8 +249,8 @@ FunctionPass *llvm::createStarbugVLIWBundleLayoutPass() {
 
 bool StarbugVLIWBundleLayout::repairFirstStraddle(
     MachineBasicBlock &MBB, uint64_t &Offset, const RISCVInstrInfo &TII,
-    unsigned HintBytes, unsigned LineBytes, unsigned MaxWidth,
-    bool HasZca) {
+    unsigned HintBytes, unsigned LineBytes, unsigned MaxWidth, bool HasZca,
+    LineRuleCounts &Counts) {
   for (auto MII = MBB.begin(), MIE = MBB.end(); MII != MIE; ++MII) {
     MachineInstr &MI = *MII;
     if (MI.getOpcode() != RISCV::STARBUG_BUNDLE_HINT) {
@@ -342,10 +354,16 @@ bool StarbugVLIWBundleLayout::repairFirstStraddle(
       // nothing here and costs a fetched NOP, so drop it. A predicated hint
       // stays: dropping it would run the operation on the untaken path.
       if (HasPred) {
+        // The hint stays, so these members are not demoted. Count the packet
+        // once; a later round walks the same header again.
+        if (Counts.Kept.insert(&MI).second)
+          Counts.Entered += Len;
         Offset += Extent;
         MII = std::prev(Scan);
         continue;
       }
+      Counts.Entered += Len;
+      Counts.Demoted += Len;
       Offset += HintBytes;
       MI.eraseFromParent();
       ++NumHintsDropped;
@@ -361,6 +379,11 @@ bool StarbugVLIWBundleLayout::repairFirstStraddle(
         dbgs() << ' ' << (G.Hinted ? G.Count : 0);
       dbgs() << " (" << Before << " -> " << After << " issue cycles)\n";
     });
+
+    Counts.Entered += Len;
+    for (const Group &G : Groups)
+      if (!G.Hinted && CReg == 0)
+        Counts.Demoted += G.Count;
 
     const DebugLoc DL = MI.getDebugLoc();
     MI.eraseFromParent();
@@ -402,9 +425,21 @@ bool StarbugVLIWBundleLayout::runOnMachineFunction(MachineFunction &MF) {
   if (!ST.hasStarbugVLIW() || !StarbugVBundleLayout)
     return false;
 
+  LineRuleCounts Counts;
+  auto Emit = [&]() {
+    const double Pct =
+        Counts.Entered ? 100.0 * double(Counts.Demoted) / double(Counts.Entered)
+                       : 0.0;
+    errs() << "starbug-line-rule: " << MF.getName()
+           << " entered=" << Counts.Entered << " demoted=" << Counts.Demoted
+           << " demoted_pct=" << format("%.2f", Pct) << "\n";
+  };
+
   const auto *TII = ST.getInstrInfo();
-  if (!TII)
+  if (!TII) {
+    Emit();
     return false;
+  }
 
   bool HasHints = false;
   for (const MachineBasicBlock &MBB : MF) {
@@ -417,8 +452,10 @@ bool StarbugVLIWBundleLayout::runOnMachineFunction(MachineFunction &MF) {
     if (HasHints)
       break;
   }
-  if (!HasHints)
+  if (!HasHints) {
+    Emit();
     return false;
+  }
 
   const unsigned LineBytes = std::max(16u, StarbugVICacheLineBytes.getValue());
   // sb2.header is a 32-bit custom-0 instruction.
@@ -451,7 +488,7 @@ bool StarbugVLIWBundleLayout::runOnMachineFunction(MachineFunction &MF) {
     for (MachineBasicBlock &MBB : MF) {
       Offset = alignTo(Offset, MBB.getAlignment());
       if (repairFirstStraddle(MBB, Offset, *TII, HintBytes, LineBytes,
-                              MaxWidth, /*HasZca=*/true)) {
+                              MaxWidth, /*HasZca=*/true, Counts)) {
         Repaired = true;
         break;
       }
@@ -461,5 +498,6 @@ bool StarbugVLIWBundleLayout::runOnMachineFunction(MachineFunction &MF) {
     Changed = true;
   }
 
+  Emit();
   return Changed;
 }

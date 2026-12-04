@@ -66,6 +66,9 @@ defvar StarbugUnsupportedFeatures =
                         !eq(!substr(!cast<string>(P), 0, 3), "Has")),
                 StarbugKeptFeatures);
 
+// Fetch marker. NumMicroOps 0 so llvm-mca does not spend an issue slot on it.
+def WriteSB2Header : SchedWrite;
+
 def StarbugVLIWModel : SchedMachineModel {
   let MicroOpBufferSize = 0;
   let IssueWidth = StarbugLaneCap;
@@ -144,12 +147,19 @@ let SchedModel = StarbugVLIWModel in {
   defvar StarbugFDivDWrites = [WriteFDiv64, WriteFSqrt64];
   defvar StarbugFDivQWrites = [WriteFDiv128, WriteFSqrt128];
 
+  defvar StarbugHeaderWrites = [WriteSB2Header];
   defvar StarbugSpecialized =
       !listconcat(StarbugALUWrites, StarbugMulWrites, StarbugIDivWrites,
                   StarbugLoadWrites, StarbugStoreWrites,
                   StarbugFMovToIWrites, StarbugFPUWrites,
                   StarbugFDivHWrites, StarbugFDivSWrites,
-                  StarbugFDivDWrites, StarbugFDivQWrites);
+                  StarbugFDivDWrites, StarbugFDivQWrites,
+                  StarbugHeaderWrites);
+
+  def : WriteRes<WriteSB2Header, []> {
+    let Latency = 0;
+    let NumMicroOps = 0;
+  }
 
   foreach W = StarbugALUWrites in {
     def : WriteRes<W, [StarbugIssue]> { let Latency = 1; }
@@ -213,6 +223,8 @@ let SchedModel = StarbugVLIWModel in {
 
   // These have an empty SchedRW, so the write foreach never sees them.
   // WriteCSR is the lane-0 class. ECALL already uses WriteJmp.
+  def : InstRW<[WriteSB2Header], (instrs SB2_HEADER)>;
+
   def : InstRW<[WriteCSR],
                (instrs FENCE, FENCE_TSO, FENCE_I, EBREAK, UNIMP,
                        SRET, MRET, MNRET, WFI, DRET,

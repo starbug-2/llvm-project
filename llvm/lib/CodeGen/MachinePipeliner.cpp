@@ -749,6 +749,8 @@ bool MachinePipeliner::useWindowScheduler(bool Changed) {
 }
 
 void SwingSchedulerDAG::setMII(unsigned ResMII, unsigned RecMII) {
+  SchedResMII = ResMII;
+  SchedRecMII = RecMII;
   if (SwpForceII > 0)
     MII = SwpForceII;
   else if (II_setByPragma > 0)
@@ -910,7 +912,11 @@ void SwingSchedulerDAG::schedule() {
   Pass.ORE->emit([&]() {
     return MachineOptimizationRemark(DEBUG_TYPE, "schedule", Loop.getStartLoc(),
                                      Loop.getHeader())
-           << "Pipelined succesfully!";
+           << "Pipelined succesfully!"
+           << " II: " << ore::NV("II", Schedule.getInitiationInterval())
+           << " MII: " << ore::NV("MII", MII)
+           << " RecMII: " << ore::NV("RecMII", SchedRecMII)
+           << " ResMII: " << ore::NV("ResMII", SchedResMII);
   });
 
   // Generate the schedule as a ModuloSchedule.
@@ -2916,6 +2922,9 @@ bool SwingSchedulerDAG::schedulePipeline(SMSchedule &Schedule) {
                  DEBUG_TYPE, "schedule", Loop.getStartLoc(), Loop.getHeader())
              << "Schedule found with Initiation Interval: "
              << ore::NV("II", Schedule.getInitiationInterval())
+             << ", MII: " << ore::NV("MII", MII)
+             << ", RecMII: " << ore::NV("RecMII", SchedRecMII)
+             << ", ResMII: " << ore::NV("ResMII", SchedResMII)
              << ", MaxStageCount: "
              << ore::NV("MaxStageCount", Schedule.getMaxStageCount());
     });

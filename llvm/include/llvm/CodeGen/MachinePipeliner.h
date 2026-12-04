@@ -275,6 +275,9 @@ class SwingSchedulerDAG : public ScheduleDAGInstrs {
 
   /// The minimum initiation interval between iterations for this schedule.
   unsigned MII = 0;
+  /// Resource and recurrence components recorded for the schedule remark.
+  unsigned SchedResMII = 0;
+  unsigned SchedRecMII = 0;
   /// The maximum initiation interval between iterations for this schedule.
   unsigned MAX_II = 0;
   /// Set to true if a valid pipelined schedule is found for the loop.

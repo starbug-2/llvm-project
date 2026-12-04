@@ -65,7 +65,10 @@ def sb2mask : RISCVOp {
 // zero. Mask bit 15 (bit 7 of the field) set means lane 0 is occupied. The
 // following operations are packed in lane order. Each declares its own width
 // in inst[1:0]. Bits [20:16] and bit 7 are zero.
-let hasSideEffects = 0, mayLoad = 0, mayStore = 0, hasNoSchedulingInfo = 1,
+// WriteNop is the default class so every other complete model already has a
+// mapping. The Starbug model overrides it with a zero-uop write: the header
+// is a fetch marker, not an issue-slot occupant, and llvm-mca must accept it.
+let hasSideEffects = 0, mayLoad = 0, mayStore = 0, SchedRW = [WriteNop],
     DecoderNamespace = "Starbug", Predicates = [HasStarbugVLIW] in
 def SB2_HEADER
     : RVInst<(outs), (ins sb2creg:$creg, sb2field8:$sense, sb2mask:$mask),
