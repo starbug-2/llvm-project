@@ -7,13 +7,19 @@
 //===----------------------------------------------------------------------===//
 
 #include "StarbugVLIWIssueRules.h"
+#include "MCTargetDesc/RISCVBaseInfo.h"
 #include "RISCVInstrInfo.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/TargetOpcodes.h"
+#include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/IR/GlobalValue.h"
+#include "llvm/Support/raw_ostream.h"
 
 using namespace llvm;
 using namespace llvm::RISCVVLIW;
@@ -528,4 +534,256 @@ bool RISCVVLIW::memoryBanksAllow(ArrayRef<MachineInstr *> Members,
   return memoryBanksAllow(Members, Cand, [&](const MachineInstr &MI) {
     return memoryBank(MI, Bank1Skew);
   });
+}
+
+// Membership rules copied from the packetizer. The verifier and the emission
+// gate have to agree on what occupies a lane, or a packet the packetizer
+// accepted would be rejected after layout, or the other way around.
+static bool isPacketizableMI(const MachineInstr &MI) {
+  if (MI.isDebugInstr() || MI.isMetaInstruction() ||
+      MI.getOpcode() == TargetOpcode::BUNDLE)
+    return false;
+
+  if (MI.isInlineAsm() || MI.isCall() || MI.isReturn() || MI.isPseudo())
+    return false;
+
+  if (MI.isTerminator() && !(MI.isBranch() && !MI.isBarrier()))
+    return false;
+
+  if (MI.hasUnmodeledSideEffects())
+    return false;
+
+  return true;
+}
+
+static bool isTransparentMI(const MachineInstr &MI, bool Enabled) {
+  return Enabled && MI.isDebugInstr();
+}
+
+static bool hasPCRelocationOperand(const MachineInstr &MI) {
+  for (const MachineOperand &MO : MI.operands()) {
+    const unsigned DirectTF =
+        MO.getTargetFlags() & RISCVII::MO_DIRECT_FLAG_MASK;
+    switch (DirectTF) {
+    case RISCVII::MO_CALL:
+    case RISCVII::MO_PCREL_LO:
+    case RISCVII::MO_PCREL_HI:
+    case RISCVII::MO_GOT_HI:
+    case RISCVII::MO_TLS_GOT_HI:
+    case RISCVII::MO_TLS_GD_HI:
+    case RISCVII::MO_TLSDESC_HI:
+    case RISCVII::MO_TLSDESC_LOAD_LO:
+    case RISCVII::MO_TLSDESC_ADD_LO:
+    case RISCVII::MO_TLSDESC_CALL:
+      return true;
+    default:
+      break;
+    }
+  }
+  return false;
+}
+
+static bool isPCRelativeSetupMI(const MachineInstr &MI) {
+  if (MI.getOpcode() == RISCV::AUIPC)
+    return true;
+  return hasPCRelocationOperand(MI);
+}
+
+static bool isLane0OnlyMI(const MachineInstr &MI) {
+  return MI.isBranch() || MI.isCall() || MI.isReturn() || MI.isTerminator() ||
+         MI.isBarrier() || MI.hasUnmodeledSideEffects() ||
+         isPCRelativeSetupMI(MI);
+}
+
+static void collectRegAccesses(const MachineInstr &MI, DenseSet<Register> &Uses,
+                               DenseSet<Register> &Defs) {
+  for (const MachineOperand &MO : MI.operands()) {
+    if (!MO.isReg())
+      continue;
+    Register Reg = MO.getReg();
+    if (!Reg)
+      continue;
+    if (MO.isUse())
+      Uses.insert(Reg);
+    if (MO.isDef())
+      Defs.insert(Reg);
+  }
+}
+
+static bool overlapsAnyRegister(Register Reg, const DenseSet<Register> &Regs,
+                                const TargetRegisterInfo &TRI) {
+  for (Register Other : Regs)
+    if (TRI.regsOverlap(Reg, Other))
+      return true;
+  return false;
+}
+
+static bool complementaryPredicates(unsigned A, unsigned B) {
+  if (A == 0 || B == 0)
+    return false;
+  return (A >> 1) == (B >> 1) && (A & 1) != (B & 1);
+}
+
+static const char *checkMembers(ArrayRef<MachineInstr *> Members,
+                                ArrayRef<unsigned> Preds,
+                                const StarbugVLIWConfig &Config,
+                                const TargetRegisterInfo &TRI) {
+  std::optional<MemBank> SeenBank;
+  bool SeenUnknown = false;
+  unsigned MemoryOps = 0;
+  for (unsigned I = 0; I < Members.size(); ++I) {
+    const MachineInstr &MI = *Members[I];
+    const OpClass Class =
+        classifyOpClass(MI, Config.Scheduler.PacketizeFP);
+    if (!Config.isLaneLegal(I, Class))
+      return "operation is illegal on its lane";
+    if (I != 0 && isLane0OnlyMI(MI))
+      return "lane-0-only operation is not in lane 0";
+    if (MI.mayLoad() || MI.mayStore()) {
+      ++MemoryOps;
+      if (MemoryOps > 2)
+        return "more than two memory operations in one packet";
+      std::optional<MemBank> Bank = memoryBank(MI, Config.Bank1Skew);
+      if (!Bank) {
+        if (MemoryOps > 1)
+          return "memory operation with an unknown bank is not alone";
+        SeenUnknown = true;
+      } else if (SeenUnknown ||
+                 (SeenBank && !banksDifferEveryIteration(*SeenBank, *Bank))) {
+        return "two memory operations touch the same bank";
+      } else {
+        SeenBank = Bank;
+      }
+    }
+  }
+
+  for (unsigned I = 0; I < Members.size(); ++I) {
+    DenseSet<Register> IUses, IDefs;
+    collectRegAccesses(*Members[I], IUses, IDefs);
+    for (unsigned J = I + 1; J < Members.size(); ++J) {
+      DenseSet<Register> JUses, JDefs;
+      collectRegAccesses(*Members[J], JUses, JDefs);
+      for (Register Reg : JUses)
+        if (overlapsAnyRegister(Reg, IDefs, TRI))
+          return "RAW dependence inside a packet";
+      const bool ComplementaryWaw =
+          complementaryPredicates(Preds[I], Preds[J]);
+      for (Register Reg : JDefs)
+        if (overlapsAnyRegister(Reg, IDefs, TRI) && !ComplementaryWaw)
+          return "WAW dependence inside a packet";
+    }
+  }
+  return nullptr;
+}
+
+// SkipMeta is set for the final verifier. CFI and other meta instructions
+// are inserted after the packetizer, and they emit no bytes, so they are not
+// lanes. The packetizer itself only steps over debug instructions.
+static const char *
+collectMembers(MachineBasicBlock &MBB, MachineBasicBlock::iterator It,
+               unsigned PacketSize, bool DebugTransparent, bool SkipMeta,
+               SmallVectorImpl<MachineInstr *> &Members) {
+  for (unsigned I = 0; I < PacketSize; ++I) {
+    while (It != MBB.end()) {
+      if (isTransparentMI(*It, DebugTransparent)) {
+        ++It;
+        continue;
+      }
+      if (SkipMeta && It->isMetaInstruction()) {
+        ++It;
+        continue;
+      }
+      break;
+    }
+    if (It == MBB.end())
+      return "packet runs off the end of the block";
+    if (It->getOpcode() == RISCV::STARBUG_BUNDLE_HINT)
+      return "packet runs into another hint";
+    if (!isPacketizableMI(*It))
+      return "hole in the dense prefix";
+    Members.push_back(&*It);
+    ++It;
+  }
+  return nullptr;
+}
+
+const char *RISCVVLIW::checkEmittedPacket(
+    MachineBasicBlock &MBB, MachineInstr &First, unsigned PacketSize,
+    const StarbugVLIWConfig &Config, const TargetRegisterInfo &TRI,
+    function_ref<unsigned(const MachineInstr &)> PredOf) {
+  if (PacketSize == 0)
+    return "empty packet";
+  if (PacketSize > Config.maxBundleWidth() || PacketSize > 8)
+    return "packet is wider than the machine";
+
+  SmallVector<MachineInstr *, 8> Members;
+  if (const char *Reason = collectMembers(
+          MBB, First.getIterator(), PacketSize,
+          Config.Scheduler.DebugInstrsTransparent, /*SkipMeta=*/false,
+          Members))
+    return Reason;
+
+  SmallVector<unsigned, 8> Preds;
+  Preds.reserve(Members.size());
+  for (const MachineInstr *MI : Members)
+    Preds.push_back(PredOf(*MI));
+  return checkMembers(Members, Preds, Config, TRI);
+}
+
+std::optional<std::string> RISCVVLIW::verifyStarbugPackets(
+    const MachineFunction &MF, const StarbugVLIWConfig &Config,
+    const TargetRegisterInfo &TRI) {
+  for (const MachineBasicBlock &MBBConst : MF) {
+    MachineBasicBlock &MBB = const_cast<MachineBasicBlock &>(MBBConst);
+    for (MachineInstr &MI : MBB) {
+      if (MI.getOpcode() != RISCV::STARBUG_BUNDLE_HINT)
+        continue;
+      if (MI.getNumOperands() < 3 || !MI.getOperand(0).isImm() ||
+          !MI.getOperand(1).isImm() || !MI.getOperand(2).isImm()) {
+        std::string Msg;
+        raw_string_ostream OS(Msg);
+        OS << "starbug packet verifier: " << MF.getName() << ' '
+           << printMBBReference(MBB) << ": hint operands are not immediates";
+        return Msg;
+      }
+      const unsigned Len = static_cast<unsigned>(MI.getOperand(0).getImm());
+      const unsigned CReg = static_cast<unsigned>(MI.getOperand(1).getImm());
+      const unsigned Sense = static_cast<unsigned>(MI.getOperand(2).getImm());
+
+      const char *Reason = nullptr;
+      if (Len == 0)
+        Reason = "empty packet";
+      else if (Len > Config.maxBundleWidth() || Len > 8)
+        Reason = "packet is wider than the machine";
+      else if (!RISCVSB2::isValidCReg(CReg))
+        Reason = "hint predicate register is invalid";
+
+      SmallVector<MachineInstr *, 8> Members;
+      SmallVector<unsigned, 8> Preds;
+      if (!Reason) {
+        Reason = collectMembers(MBB, std::next(MI.getIterator()), Len,
+                                Config.Scheduler.DebugInstrsTransparent,
+                                /*SkipMeta=*/true, Members);
+      }
+      if (!Reason) {
+        for (unsigned Lane = 0; Lane < Members.size(); ++Lane) {
+          if (CReg == 0) {
+            Preds.push_back(0);
+            continue;
+          }
+          const bool TestZero = (Sense & RISCVSB2::laneFieldBit(Lane)) != 0;
+          Preds.push_back((CReg << 1) | (TestZero ? 1u : 0u));
+        }
+        Reason = checkMembers(Members, Preds, Config, TRI);
+      }
+      if (!Reason)
+        continue;
+      std::string Msg;
+      raw_string_ostream OS(Msg);
+      OS << "starbug packet verifier: " << MF.getName() << ' '
+         << printMBBReference(MBB) << ": " << Reason;
+      return Msg;
+    }
+  }
+  return std::nullopt;
 }

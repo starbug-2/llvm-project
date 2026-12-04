@@ -19,10 +19,14 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include <optional>
+#include <string>
 
 namespace llvm {
 
+class MachineBasicBlock;
+class MachineFunction;
 class MachineInstr;
+class TargetRegisterInfo;
 
 namespace RISCVVLIW {
 
@@ -54,6 +58,23 @@ bool memoryBanksAllow(ArrayRef<MachineInstr *> Members,
 bool memoryBanksAllow(
     ArrayRef<MachineInstr *> Members, const MachineInstr &Cand,
     function_ref<std::optional<MemBank>(const MachineInstr &)> BankOf);
+
+// True when the PacketSize instructions that follow First, skipping debug
+// instructions when the config says they are transparent, may share one
+// execute-packet header. PredOf is the packetizer's per-instruction nibble
+// (0 is unconditional). A null result is legal; otherwise the string is the
+// rule that failed.
+const char *checkEmittedPacket(
+    MachineBasicBlock &MBB, MachineInstr &First, unsigned PacketSize,
+    const StarbugVLIWConfig &Config, const TargetRegisterInfo &TRI,
+    function_ref<unsigned(const MachineInstr &)> PredOf);
+
+// Every STARBUG_BUNDLE_HINT in MF. Empty when every packet is legal.
+// Non-emitting meta instructions between a hint and its members are skipped,
+// because the frame pass inserts them after the packetizer has run.
+std::optional<std::string>
+verifyStarbugPackets(const MachineFunction &MF, const StarbugVLIWConfig &Config,
+                     const TargetRegisterInfo &TRI);
 
 } // namespace RISCVVLIW
 

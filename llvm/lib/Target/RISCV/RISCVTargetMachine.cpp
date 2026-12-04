@@ -155,6 +155,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeRISCVTarget() {
   initializeRISCVLoadStoreOptPass(*PR);
   initializeStarbugVLIWPacketizerPass(*PR);
   initializeStarbugVLIWBundleLayoutPass(*PR);
+  initializeStarbugPacketVerifyPass(*PR);
   initializeStarbugNarrowIVPass(*PR);
   initializeStarbugSuperblockPass(*PR);
   initializeRISCVPreAllocZilsdOptPass(*PR);
@@ -651,6 +652,10 @@ void RISCVPassConfig::addPreEmitPass2() {
   // which the byte offset of a bundle -- and therefore whether the fetch unit
   // will accept it -- can be known.
   addPass(createStarbugVLIWBundleLayoutPass());
+  // After layout, so a hint that was split or dropped is checked in the form
+  // that will be emitted. Off in release builds.
+  if (starbugVerifyPacketsEnabled())
+    addPass(createStarbugPacketVerifyPass());
 }
 
 void RISCVPassConfig::addMachineSSAOptimization() {

@@ -65,6 +65,7 @@ add_llvm_target(RISCVCodeGen
   RISCVRegisterInfo.cpp
   RISCVSelectionDAGInfo.cpp
   StarbugNarrowIV.cpp
+  StarbugPacketVerify.cpp
   StarbugSplitAccum.cpp
   StarbugSuperblock.cpp
   StarbugVLIWBundleLayout.cpp

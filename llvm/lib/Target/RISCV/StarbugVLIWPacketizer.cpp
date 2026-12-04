@@ -453,92 +453,10 @@ static bool dependenciesAreComplementaryWaw(
   return SawWaw;
 }
 
-/// Final safety gate for a formed packet.
-///
-/// STARBUG hardware trusts the HINT unconditionally: there is no interlock
-/// that detects a bundle whose members are actually dependent, so a bad hint
-/// is a silent wrong answer rather than a fault. This re-derives the facts
-/// from the final instruction sequence. A failed check leaves unconditional
-/// operations scalar. A predicated operation still needs its own header, which
-/// the caller emits; dropping that header would run it on the untaken path.
-/// Complementary predicates are the one WAW the header is allowed to keep.
-static bool isPacketSafeToHint(
-    MachineBasicBlock &MBB, MachineInstr &First, unsigned PacketSize,
-    bool DebugTransparent, const TargetRegisterInfo &TRI,
-    const DenseMap<MachineInstr *, unsigned> &Preds, unsigned Bank1Skew) {
-  if (PacketSize == 0)
-    return false;
-
-  // Collect the instructions that will actually follow the hint, in program
-  // order, rather than trusting the packet bookkeeping.
-  SmallVector<MachineInstr *, 8> Members;
-  auto It = First.getIterator();
-  for (unsigned I = 0; I < PacketSize; ++I) {
-    // Debug instructions emit nothing, so they do not sit between the hint and
-    // its members in the encoded stream and must not be counted here.
-    while (It != MBB.end() && isTransparentMI(*It, DebugTransparent))
-      ++It;
-    if (It == MBB.end())
-      return false;
-    // Anything else that is not a real, packetizable instruction breaks the
-    // "next N instructions" contract the hint encodes.
-    if (!isPacketizableMI(*It))
-      return false;
-    Members.push_back(&*It);
-    ++It;
-  }
-
-  std::optional<MemBank> SeenBank;
-  bool SeenUnknown = false;
-  unsigned MemoryOps = 0;
-  for (unsigned I = 0; I < Members.size(); ++I) {
-    const MachineInstr &MI = *Members[I];
-    if (MI.mayLoad() || MI.mayStore()) {
-      ++MemoryOps;
-      if (MemoryOps > 2)
-        return false;
-      std::optional<MemBank> Bank = memoryBank(MI, Bank1Skew);
-      if (!Bank) {
-        // An unknown bank stays the only memory operation.
-        if (MemoryOps > 1)
-          return false;
-        SeenUnknown = true;
-      } else if (SeenUnknown ||
-                 (SeenBank && !banksDifferEveryIteration(*SeenBank, *Bank))) {
-        return false;
-      } else {
-        SeenBank = Bank;
-      }
-    }
-    if (I != 0 && isLane0OnlyMI(MI))
-      return false;
-  }
-
-  // Every lane reads the register file in the same cycle and writes back in
-  // the same cycle, so a RAW pair can never be satisfied and a WAW pair has no
-  // defined winner. Both must be absent. (WAR is architecturally safe here and
-  // is deliberately permitted.)
-  for (unsigned I = 0; I < Members.size(); ++I) {
-    DenseSet<Register> IUses, IDefs;
-    collectRegAccesses(*Members[I], IUses, IDefs);
-    for (unsigned J = I + 1; J < Members.size(); ++J) {
-      DenseSet<Register> JUses, JDefs;
-      collectRegAccesses(*Members[J], JUses, JDefs);
-
-      for (Register Reg : JUses)               // RAW: J reads what I writes
-        if (overlapsAnyRegister(Reg, IDefs, TRI))
-          return false;
-      // Complementary predicates may write one register. Exactly one fires.
-      const bool ComplementaryWaw = complementaryPredicates(
-          Preds.lookup(Members[I]), Preds.lookup(Members[J]));
-      for (Register Reg : JDefs)
-        if (overlapsAnyRegister(Reg, IDefs, TRI) && !ComplementaryWaw)
-          return false;
-    }
-  }
-
-  return true;
-}
+// STARBUG hardware trusts the HINT unconditionally. checkEmittedPacket
+// re-derives the facts from the final instruction sequence. A failed check
+// leaves unconditional operations scalar. A predicated operation still needs
+// its own header, which the caller emits.
 
 } // namespace
 
@@ -1023,9 +941,11 @@ bool StarbugVLIWPacketizer::packetizeBasicBlock(MachineBasicBlock &MBB,
       unsigned CReg = 0, Sense = 0;
       const bool Shared = encodeSharedPred(Nibbles, CReg, Sense);
       if (Shared &&
-          isPacketSafeToHint(MBB, First, PacketSize,
-                             Config.Scheduler.DebugInstrsTransparent, *TRI,
-                             Predicates, Config.Bank1Skew)) {
+          RISCVVLIW::checkEmittedPacket(
+              MBB, First, PacketSize, Config, *TRI,
+              [&](const MachineInstr &MI) {
+                return Predicates.lookup(const_cast<MachineInstr *>(&MI));
+              }) == nullptr) {
         BuildMI(MBB, First, First.getDebugLoc(),
                 TII->get(RISCV::STARBUG_BUNDLE_HINT))
             .addImm(static_cast<int64_t>(PacketSize))
@@ -1252,6 +1172,13 @@ bool StarbugVLIWPacketizer::packetizeBasicBlock(MachineBasicBlock &MBB,
     }
     if (isBarrier(*MII)) {
       flushPacket();
+      // The fence has done its job: this packet does not borrow from the next
+      // modulo cycle. Drop it so it is not encoded.
+      if (MII->getOpcode() == RISCV::STARBUG_CYCLE_FENCE) {
+        MII = MBB.erase(MII);
+        Changed = true;
+        continue;
+      }
       ++MII;
       continue;
     }
@@ -1396,6 +1323,12 @@ bool StarbugVLIWPacketizer::packetizeBasicBlock(MachineBasicBlock &MBB,
   }
 
   flushPacket();
+
+  // Reordering a kill ahead of another use leaves that use looking undefined.
+  // The register is still live; only the flag moved. Recompute from the
+  // block's live-outs, which a within-block reorder does not change.
+  if (Changed)
+    recomputeLivenessFlags(MBB);
 
   return Changed;
 }
